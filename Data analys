@@ -1,0 +1,1095 @@
+# Boston sea level and temperature analysis
+#Libraries
+
+setwd("D:/RESIT")
+
+packages_needed <- c(
+  "tidyverse", "lubridate", "zoo", "broom",
+  "lmtest", "sandwich", "car", "Kendall", "forecast"
+)
+
+for (pkg in packages_needed) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+  }
+  library(pkg, character.only = TRUE)
+}
+#Plots
+plot_font <- "Arial"
+font_scale <- 2
+base_font_size <- 11 * font_scale
+
+if (.Platform$OS.type == "windows") {
+  windowsFonts(Arial = windowsFont("Arial"))
+}
+
+theme_set(
+  theme_minimal(base_family = plot_font, base_size = base_font_size) +
+    theme(
+      text = element_text(face = "bold", family = plot_font, colour = "black"),
+      axis.title = element_text(face = "bold", family = plot_font),
+      axis.text = element_text(face = "bold", family = plot_font),
+      plot.title = element_text(face = "bold", family = plot_font, hjust = 0.5),
+      legend.title = element_text(face = "bold", family = plot_font),
+      legend.text = element_text(face = "bold", family = plot_font),
+      panel.grid.major = element_line(colour = "lightgrey", linewidth = 0.4),
+      panel.grid.minor = element_line(colour = "lightgrey", linewidth = 0.2),
+      panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)
+    )
+)
+
+#Read and load the data
+msl_data <- read.csv("NOAAMONTHLYSEALEVEL.csv", stringsAsFactors = FALSE)
+
+required_cols <- c("Year", "Month", "RAWMSL", "MSLADJUST", "MSLDATA", "Temp")
+missing_cols <- setdiff(required_cols, names(msl_data))
+
+if (length(missing_cols) > 0) {
+  stop(paste("Missing required columns:", paste(missing_cols, collapse = ", ")))
+}
+
+#change the variables
+msl_data <- msl_data %>%
+  mutate(
+    Year = suppressWarnings(as.numeric(as.character(Year))),
+    Month = suppressWarnings(as.numeric(as.character(Month))),
+    RAWMSL = suppressWarnings(as.numeric(as.character(RAWMSL))),
+    MSLADJUST = suppressWarnings(as.numeric(as.character(MSLADJUST))),
+    MSLDATA = suppressWarnings(as.numeric(as.character(MSLDATA))),
+    Temp_F = suppressWarnings(as.numeric(as.character(Temp))),
+    Temp = (Temp_F - 32) * 5 / 9
+  ) %>%
+  mutate(Date = make_date(Year, Month, 1)) %>%
+  filter(!is.na(Date), Year >= 1936, Year <= 2025) %>%
+  arrange(Date) %>%
+  mutate(
+    Month_label = month(Date, label = TRUE, abbr = TRUE),
+    Month_num = month(Date),
+    Quarter = quarter(Date),
+    Season = case_when(
+      Month_num %in% c(12, 1, 2) ~ "Winter",
+      Month_num %in% c(3, 4, 5) ~ "Spring",
+      Month_num %in% c(6, 7, 8) ~ "Summer",
+      TRUE ~ "Autumn"
+    ),
+    Season = factor(Season, levels = c("Winter", "Spring", "Summer", "Autumn"))
+  )
+
+if (nrow(msl_data) == 0) stop("No valid dates remained.")
+
+#Skip the missing values
+missing_summary <- sapply(
+  msl_data[, c("Year", "Month", "RAWMSL", "MSLADJUST", "MSLDATA", "Temp")],
+  function(x) sum(is.na(x))
+)
+
+print("Missing Data Points:")
+print(missing_summary)
+
+#Run the summary statistics
+summary_stats <- msl_data %>%
+  summarise(
+    Records = n(),
+    Start_Date = min(Date, na.rm = TRUE),
+    End_Date = max(Date, na.rm = TRUE),
+    Mean_Temp_C = mean(Temp, na.rm = TRUE),
+    SD_Temp_C = sd(Temp, na.rm = TRUE),
+    Median_Temp_C = median(Temp, na.rm = TRUE),
+    Mean_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    SD_MSLDATA = sd(MSLDATA, na.rm = TRUE),
+    Median_MSLDATA = median(MSLDATA, na.rm = TRUE),
+    Mean_MSLADJUST = mean(MSLADJUST, na.rm = TRUE),
+    SD_MSLADJUST = sd(MSLADJUST, na.rm = TRUE),
+    Median_MSLADJUST = median(MSLADJUST, na.rm = TRUE)
+  )
+
+print("Summary statistics:")
+print(summary_stats)
+
+#Monthly trend
+full_date_grid <- tibble(Date = seq(min(msl_data$Date), max(msl_data$Date), by = "month"))
+
+analysis_data <- full_date_grid %>%
+  left_join(msl_data, by = "Date") %>%
+  arrange(Date) %>%
+  mutate(
+    Temp_lag1 = lag(Temp, 1),
+    Temp_lag3 = lag(Temp, 3),
+    Temp_lag6 = lag(Temp, 6),
+    Temp_lag12 = lag(Temp, 12)
+  )
+
+#Data for analysis
+model_data <- analysis_data %>%
+  drop_na(Temp, MSLDATA, MSLADJUST, Temp_lag1, Temp_lag3, Temp_lag6, Temp_lag12) %>%
+  mutate(
+    Year = year(Date),
+    Month_num = month(Date),
+    Month_label = month(Date, label = TRUE, abbr = TRUE),
+    Quarter = quarter(Date),
+    Season = case_when(
+      Month_num %in% c(12, 1, 2) ~ "Winter",
+      Month_num %in% c(3, 4, 5) ~ "Spring",
+      Month_num %in% c(6, 7, 8) ~ "Summer",
+      TRUE ~ "Autumn"
+    ),
+    Season = factor(Season, levels = c("Winter", "Spring", "Summer", "Autumn"))
+  )
+#Transformations you have to do
+
+msl_shift <- abs(min(model_data$MSLDATA, na.rm = TRUE)) + 1
+msladj_shift <- abs(min(model_data$MSLADJUST, na.rm = TRUE)) + 1
+temp_shift <- abs(min(model_data$Temp, na.rm = TRUE)) + 1
+
+model_data <- model_data %>%
+  mutate(
+    Temp_z = as.numeric(scale(Temp)),
+    MSLDATA_z = as.numeric(scale(MSLDATA)),
+    Temp_log = log(Temp + temp_shift),
+    MSLDATA_log = log(MSLDATA + msl_shift),
+    MSLADJUST_log = log(MSLADJUST + msladj_shift)
+  )
+
+#Correlation tests
+cor_results <- tibble(
+  Variable_Pair = c(
+    "Temp vs MSLDATA (Spearman)",
+    "Temp_lag1 vs MSLDATA (Spearman)",
+    "Temp_lag3 vs MSLDATA (Spearman)",
+    "Temp_lag6 vs MSLDATA (Spearman)",
+    "Temp_lag12 vs MSLDATA (Spearman)"
+  ),
+  Correlation = c(
+    cor(model_data$Temp, model_data$MSLDATA, use = "complete.obs", method = "spearman"),
+    cor(model_data$Temp_lag1, model_data$MSLDATA, use = "complete.obs", method = "spearman"),
+    cor(model_data$Temp_lag3, model_data$MSLDATA, use = "complete.obs", method = "spearman"),
+    cor(model_data$Temp_lag6, model_data$MSLDATA, use = "complete.obs", method = "spearman"),
+    cor(model_data$Temp_lag12, model_data$MSLDATA, use = "complete.obs", method = "spearman")
+  )
+)
+
+spearman_test <- cor.test(model_data$Temp, model_data$MSLDATA, method = "spearman")
+
+cor_tests_table <- tibble(
+  Test = "Spearman: Temp vs MSLDATA",
+  Statistic = unname(spearman_test$statistic),
+  P_Value = spearman_test$p.value
+)
+
+print("Correlation results:")
+print(cor_results)
+print("Correlation significance:")
+print(cor_tests_table)
+
+#Regressions
+model_temp_msl_log <- lm(MSLDATA_log ~ Temp_log, data = model_data)
+
+annual_summary_for_model <- msl_data %>%
+  group_by(Year) %>%
+  summarise(
+    Annual_Avg_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    Annual_Avg_Temp_C = mean(Temp, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+model_temp_msl_yearly <- lm(Annual_Avg_MSLDATA ~ Annual_Avg_Temp_C, data = annual_summary_for_model)
+
+regression_table <- bind_rows(
+  broom::tidy(model_temp_msl_log) %>% mutate(Model = "Log Monthly MSLDATA vs Log Temp"),
+  broom::tidy(model_temp_msl_yearly) %>% mutate(Model = "Annual Avg MSLDATA vs Annual Avg Temp")
+)
+
+model_fit_table <- bind_rows(
+  broom::glance(model_temp_msl_log) %>% mutate(Model = "Log Monthly MSLDATA vs Log Temp"),
+  broom::glance(model_temp_msl_yearly) %>% mutate(Model = "Annual Avg MSLDATA vs Annual Avg Temp")
+)
+
+print("Regression coefficients:")
+print(regression_table)
+print("Regression fit statistics:")
+print(model_fit_table)
+print("Yearly regression summary:")
+print(summary(model_temp_msl_yearly))
+
+#Diagnostics
+main_model <- model_temp_msl_log
+
+diagnostic_data <- tibble(
+  Residuals = resid(main_model),
+  StdResiduals = rstandard(main_model),
+  CooksD = cooks.distance(main_model),
+  Leverage = hatvalues(main_model)
+)
+
+shapiro_test_residuals <- shapiro.test(resid(main_model))
+dw_test_result <- lmtest::dwtest(main_model)
+bp_test_result <- lmtest::bptest(main_model)
+lb_test_result <- Box.test(resid(main_model), lag = 12, type = "Ljung-Box")
+
+robust_vcov <- sandwich::vcovHC(main_model, type = "HC1")
+robust_se <- sqrt(diag(robust_vcov))
+coef_est <- coef(main_model)
+robust_t <- coef_est / robust_se
+robust_p <- 2 * pt(abs(robust_t), df = df.residual(main_model), lower.tail = FALSE)
+
+robust_se_table <- tibble(
+  Term = names(coef_est),
+  Estimate = unname(coef_est),
+  Robust_SE = unname(robust_se),
+  Robust_t = unname(robust_t),
+  Robust_p = unname(robust_p)
+)
+
+influential_points <- diagnostic_data %>%
+  mutate(Date = model_data$Date) %>%
+  filter(CooksD > (4 / nrow(model_data)))
+
+print("Shapiro-Wilk Test:")
+print(shapiro_test_residuals)
+print("Durbin-Watson Test:")
+print(dw_test_result)
+print("Breusch-Pagan Test:")
+print(bp_test_result)
+print("Ljung-Box Test:")
+print(lb_test_result)
+print("Robust standard errors:")
+print(robust_se_table)
+print("Potential influential points:")
+print(influential_points)
+
+#Seasonal trends
+anova_month_msl <- aov(MSLDATA ~ factor(Month_num), data = model_data)
+anova_month_temp <- aov(Temp ~ factor(Month_num), data = model_data)
+
+kruskal_msl <- kruskal.test(MSLDATA ~ factor(Month_num), data = model_data)
+kruskal_temp <- kruskal.test(Temp ~ factor(Month_num), data = model_data)
+
+anova_season_msl <- aov(MSLDATA ~ Season, data = model_data)
+anova_season_temp <- aov(Temp ~ Season, data = model_data)
+
+print("ANOVA: Sea level by month")
+print(summary(anova_month_msl))
+print("ANOVA: Temperature by month")
+print(summary(anova_month_temp))
+print("Kruskal-Wallis: Sea level by month")
+print(kruskal_msl)
+print("Kruskal-Wallis: Temperature by month")
+print(kruskal_temp)
+print("ANOVA: Sea level by season")
+print(summary(anova_season_msl))
+print("ANOVA: Temperature by season")
+print(summary(anova_season_temp))
+
+#Summary
+monthly_summary <- model_data %>%
+  group_by(Month_label, Month_num) %>%
+  summarise(
+    Avg_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    Avg_Temp_C = mean(Temp, na.rm = TRUE),
+    Median_MSLDATA = median(MSLDATA, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(Month_num)
+
+seasonal_summary <- model_data %>%
+  group_by(Season) %>%
+  summarise(
+    Avg_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    Avg_Temp_C = mean(Temp, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+annual_summary <- msl_data %>%
+  group_by(Year) %>%
+  summarise(
+    Annual_Avg_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    Annual_Avg_Temp_C = mean(Temp, na.rm = TRUE),
+    Annual_Max_MSLDATA = max(MSLDATA, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Date_MidYear = as.Date(paste0(Year, "-06-30")))
+
+print("Monthly summary:")
+print(monthly_summary)
+print("Seasonal summary:")
+print(seasonal_summary)
+print("Annual summary:")
+print(annual_summary)
+
+#Observed changes
+
+overall_temperature_change <- tail(annual_summary$Annual_Avg_Temp_C, 1) -
+  head(annual_summary$Annual_Avg_Temp_C, 1)
+
+overall_sea_level_change <- tail(annual_summary$Annual_Avg_MSLDATA, 1) -
+  head(annual_summary$Annual_Avg_MSLDATA, 1)
+
+overall_observed_change_table <- tibble(
+  Variable = c("Temperature", "Sea Level"),
+  Start_Year = c(min(annual_summary$Year), min(annual_summary$Year)),
+  End_Year = c(max(annual_summary$Year), max(annual_summary$Year)),
+  Start_Value = c(
+    head(annual_summary$Annual_Avg_Temp_C, 1),
+    head(annual_summary$Annual_Avg_MSLDATA, 1)
+  ),
+  End_Value = c(
+    tail(annual_summary$Annual_Avg_Temp_C, 1),
+    tail(annual_summary$Annual_Avg_MSLDATA, 1)
+  ),
+  Overall_Change = c(overall_temperature_change, overall_sea_level_change),
+  Units = c("°C", "m")
+)
+
+print("Overall observed change across study period:")
+print(overall_observed_change_table)
+
+# Annual patterns
+annual_msl_trend <- lm(Annual_Avg_MSLDATA ~ Year, data = annual_summary)
+annual_temp_trend <- lm(Annual_Avg_Temp_C ~ Year, data = annual_summary)
+
+mk_msl <- Kendall::MannKendall(annual_summary$Annual_Avg_MSLDATA)
+mk_temp <- Kendall::MannKendall(annual_summary$Annual_Avg_Temp_C)
+
+print("Annual trend: Sea level")
+print(summary(annual_msl_trend))
+print("Annual trend: Temperature")
+print(summary(annual_temp_trend))
+print("Mann-Kendall trend tests:")
+print(mk_msl)
+print(mk_temp)
+
+#Time series requirements
+start_year <- min(model_data$Year)
+start_month <- min(model_data$Month_num[model_data$Year == start_year])
+
+msl_ts <- ts(model_data$MSLDATA, start = c(start_year, start_month), frequency = 12)
+temp_ts <- ts(model_data$Temp, start = c(start_year, start_month), frequency = 12)
+
+msl_decomp <- decompose(msl_ts, type = "additive")
+
+#Plot the data
+monthly_ts_raw <- model_data %>%
+  arrange(Date) %>%
+  mutate(
+    MSLDATA_smooth_12 = zoo::rollapply(
+      MSLDATA,
+      width = 12,
+      FUN = mean,
+      fill = NA,
+      align = "right",
+      partial = TRUE
+    )
+  )
+
+annual_plot_data <- msl_data %>%
+  group_by(Year) %>%
+  summarise(
+    Annual_Avg_MSLDATA = mean(MSLDATA, na.rm = TRUE),
+    Annual_Avg_Temp_C = mean(Temp, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Date_MidYear = as.Date(paste0(Year, "-06-30")),
+    SeaLevel_Smoothed = zoo::rollapply(
+      Annual_Avg_MSLDATA,
+      width = 5,
+      FUN = mean,
+      fill = NA,
+      align = "right",
+      partial = TRUE
+    ),
+    Temp_Smoothed = zoo::rollapply(
+      Annual_Avg_Temp_C,
+      width = 5,
+      FUN = mean,
+      fill = NA,
+      align = "right",
+      partial = TRUE
+    )
+  )
+
+#Running average
+msl_smooth <- monthly_ts_raw$MSLDATA_smooth_12
+valid_index <- which(!is.na(msl_smooth))
+msl_smooth <- msl_smooth[valid_index]
+
+start_year_smooth <- year(monthly_ts_raw$Date[valid_index[1]])
+start_month_smooth <- month(monthly_ts_raw$Date[valid_index[1]])
+
+msl_smooth_ts <- ts(
+  msl_smooth,
+  start = c(start_year_smooth, start_month_smooth),
+  frequency = 12
+)
+
+smooth_dates <- monthly_ts_raw$Date[valid_index]
+
+#Annual forecasts
+annual_plot_train <- annual_plot_data %>%
+  filter(Year <= 2024)
+
+annual_msl_ts_2024 <- ts(annual_plot_train$Annual_Avg_MSLDATA, start = min(annual_plot_train$Year))
+hw_model_msl_annual <- HoltWinters(annual_msl_ts_2024, gamma = FALSE)
+hw_forecast_msl <- forecast(hw_model_msl_annual, h = 1)
+
+annual_temp_ts_2024 <- ts(annual_plot_train$Annual_Avg_Temp_C, start = min(annual_plot_train$Year))
+hw_model_temp_annual <- HoltWinters(annual_temp_ts_2024, gamma = FALSE)
+hw_forecast_temp <- forecast(hw_model_temp_annual, h = 1)
+
+forecast_date_annual <- as.Date("2025-06-30")
+
+forecast_msl_df <- tibble(
+  Date_MidYear = forecast_date_annual,
+  Forecast = as.numeric(hw_forecast_msl$mean),
+  Lo80 = as.numeric(hw_forecast_msl$lower[, 1]),
+  Hi80 = as.numeric(hw_forecast_msl$upper[, 1]),
+  Lo95 = as.numeric(hw_forecast_msl$lower[, 2]),
+  Hi95 = as.numeric(hw_forecast_msl$upper[, 2])
+)
+
+forecast_temp_df <- tibble(
+  Date_MidYear = forecast_date_annual,
+  Forecast = as.numeric(hw_forecast_temp$mean),
+  Lo80 = as.numeric(hw_forecast_temp$lower[, 1]),
+  Hi80 = as.numeric(hw_forecast_temp$upper[, 1]),
+  Lo95 = as.numeric(hw_forecast_temp$lower[, 2]),
+  Hi95 = as.numeric(hw_forecast_temp$upper[, 2])
+)
+
+last_hist_msl <- annual_plot_train %>% filter(Date_MidYear == max(Date_MidYear))
+forecast_msl_df <- bind_rows(
+  tibble(
+    Date_MidYear = last_hist_msl$Date_MidYear,
+    Forecast = last_hist_msl$Annual_Avg_MSLDATA,
+    Lo80 = last_hist_msl$Annual_Avg_MSLDATA,
+    Hi80 = last_hist_msl$Annual_Avg_MSLDATA,
+    Lo95 = last_hist_msl$Annual_Avg_MSLDATA,
+    Hi95 = last_hist_msl$Annual_Avg_MSLDATA
+  ),
+  forecast_msl_df
+)
+
+last_hist_temp <- annual_plot_train %>% filter(Date_MidYear == max(Date_MidYear))
+forecast_temp_df <- bind_rows(
+  tibble(
+    Date_MidYear = last_hist_temp$Date_MidYear,
+    Forecast = last_hist_temp$Annual_Avg_Temp_C,
+    Lo80 = last_hist_temp$Annual_Avg_Temp_C,
+    Hi80 = last_hist_temp$Annual_Avg_Temp_C,
+    Lo95 = last_hist_temp$Annual_Avg_Temp_C,
+    Hi95 = last_hist_temp$Annual_Avg_Temp_C
+  ),
+  forecast_temp_df
+)
+
+#Forecast tests
+train_end <- c(2023, 12)
+
+msl_train <- window(msl_smooth_ts, end = train_end)
+msl_test  <- window(msl_smooth_ts, start = c(2024, 1))
+
+temp_train <- window(temp_ts, end = train_end)
+temp_test  <- window(temp_ts, start = c(2024, 1))
+
+if (length(msl_test) == 0 || length(temp_test) == 0) {
+  stop("No 2024-2025 test data found in dataset. Check date range.")
+}
+
+h_msl <- length(msl_test)
+h_temp <- length(temp_test)
+
+# Holt-Winters validation forecasts
+hw_msl_monthly <- HoltWinters(msl_train, gamma = FALSE)
+fc_hw_msl <- forecast(hw_msl_monthly, h = h_msl)
+
+hw_temp_monthly <- HoltWinters(temp_train, gamma = FALSE)
+fc_hw_temp <- forecast(hw_temp_monthly, h = h_temp)
+
+# TBATS validation forecasts
+tbats_msl <- tbats(msl_train)
+fc_tbats_msl <- forecast(tbats_msl, h = h_msl)
+
+tbats_temp <- tbats(temp_train)
+fc_tbats_temp <- forecast(tbats_temp, h = h_temp)
+
+#2 Year future forecasts
+future_h <- 24
+
+hw_msl_full <- HoltWinters(msl_smooth_ts, gamma = FALSE)
+future_hw_msl <- forecast(hw_msl_full, h = future_h)
+
+tbats_msl_full <- tbats(msl_smooth_ts)
+future_tbats_msl <- forecast(tbats_msl_full, h = future_h)
+
+hw_temp_full <- HoltWinters(temp_ts, gamma = FALSE)
+future_hw_temp <- forecast(hw_temp_full, h = future_h)
+
+tbats_temp_full <- tbats(temp_ts)
+future_tbats_temp <- forecast(tbats_temp_full, h = future_h)
+
+#Accuracy
+calc_metrics <- function(actual, predicted) {
+  actual <- as.numeric(actual)
+  predicted <- as.numeric(predicted)
+  error <- actual - predicted
+  
+  mae <- mean(abs(error), na.rm = TRUE)
+  rmse <- sqrt(mean(error^2, na.rm = TRUE))
+  mape <- mean(abs(error / actual), na.rm = TRUE) * 100
+  
+  c(MAE = mae, RMSE = rmse, MAPE = mape)
+}
+
+#Forecast accuracy
+hw_msl_metrics <- calc_metrics(msl_test, fc_hw_msl$mean)
+tbats_msl_metrics <- calc_metrics(msl_test, fc_tbats_msl$mean)
+
+hw_temp_metrics <- calc_metrics(temp_test, fc_hw_temp$mean)
+tbats_temp_metrics <- calc_metrics(temp_test, fc_tbats_temp$mean)
+
+forecast_accuracy_table <- tibble(
+  Model = c("Holt-Winters", "TBATS", "Holt-Winters", "TBATS"),
+  Variable = c("Sea Level (12-month mean)", "Sea Level (12-month mean)", "Temperature", "Temperature"),
+  MAE = c(hw_msl_metrics["MAE"], tbats_msl_metrics["MAE"],
+          hw_temp_metrics["MAE"], tbats_temp_metrics["MAE"]),
+  RMSE = c(hw_msl_metrics["RMSE"], tbats_msl_metrics["RMSE"],
+           hw_temp_metrics["RMSE"], tbats_temp_metrics["RMSE"]),
+  MAPE = c(hw_msl_metrics["MAPE"], tbats_msl_metrics["MAPE"],
+           hw_temp_metrics["MAPE"], tbats_temp_metrics["MAPE"])
+)
+
+print("Forecast accuracy comparison (2024-2025):")
+print(forecast_accuracy_table)
+
+#Tables
+train_dates_msl <- smooth_dates[1:length(msl_train)]
+test_dates_msl <- smooth_dates[(length(msl_train) + 1):length(smooth_dates)]
+
+
+temp_dates_full <- seq(
+  as.Date(sprintf("%d-%02d-01", start_year, start_month)),
+  by = "month",
+  length.out = length(temp_ts)
+)
+test_dates_temp <- temp_dates_full[(length(temp_train) + 1):length(temp_dates_full)]
+
+validation_table <- tibble(
+  Date = test_dates_msl,
+  Actual_SeaLevel_12moMean = as.numeric(msl_test),
+  HW_SeaLevel_12moMean = as.numeric(fc_hw_msl$mean),
+  TBATS_SeaLevel_12moMean = as.numeric(fc_tbats_msl$mean)
+)
+
+temperature_validation_table <- tibble(
+  Date = test_dates_temp,
+  Actual_Temperature = as.numeric(temp_test),
+  HW_Temperature = as.numeric(fc_hw_temp$mean),
+  TBATS_Temperature = as.numeric(fc_tbats_temp$mean)
+)
+
+print("Actual vs modelled sea-level values (2024-2025):")
+print(validation_table)
+print("Actual vs modelled temperature values (2024-2025):")
+print(temperature_validation_table)
+
+#Forecast tables
+future_dates_msl <- seq(max(smooth_dates) %m+% months(1), by = "month", length.out = future_h)
+future_dates_temp <- seq(max(temp_dates_full) %m+% months(1), by = "month", length.out = future_h)
+
+future_forecast_table <- tibble(
+  Date = future_dates_msl,
+  HW_SeaLevel_Future_12moMean = as.numeric(future_hw_msl$mean),
+  TBATS_SeaLevel_Future_12moMean = as.numeric(future_tbats_msl$mean)
+)
+
+future_temperature_table <- tibble(
+  Date = future_dates_temp,
+  HW_Temperature_Future = as.numeric(future_hw_temp$mean),
+  TBATS_Temperature_Future = as.numeric(future_tbats_temp$mean)
+)
+
+print("Future sea-level forecasts beyond dataset end:")
+print(future_forecast_table)
+print("Future temperature forecasts beyond dataset end:")
+print(future_temperature_table)
+
+#Forecast results
+hw_combined_dates_msl <- c(test_dates_msl, future_dates_msl)
+tbats_combined_dates_msl <- c(test_dates_msl, future_dates_msl)
+
+hw_combined_values_msl <- c(as.numeric(fc_hw_msl$mean), as.numeric(future_hw_msl$mean))
+tbats_combined_values_msl <- c(as.numeric(fc_tbats_msl$mean), as.numeric(future_tbats_msl$mean))
+
+hw_combined_dates_temp <- c(test_dates_temp, future_dates_temp)
+tbats_combined_dates_temp <- c(test_dates_temp, future_dates_temp)
+
+hw_combined_values_temp <- c(as.numeric(fc_hw_temp$mean), as.numeric(future_hw_temp$mean))
+tbats_combined_values_temp <- c(as.numeric(fc_tbats_temp$mean), as.numeric(future_tbats_temp$mean))
+
+forecast_change_table <- tibble(
+  Model = c("Holt-Winters", "TBATS", "Holt-Winters", "TBATS"),
+  Variable = c("Sea Level", "Sea Level", "Temperature", "Temperature"),
+  Forecast_Start = c(
+    as.character(min(hw_combined_dates_msl)),
+    as.character(min(tbats_combined_dates_msl)),
+    as.character(min(hw_combined_dates_temp)),
+    as.character(min(tbats_combined_dates_temp))
+  ),
+  Forecast_End = c(
+    as.character(max(hw_combined_dates_msl)),
+    as.character(max(tbats_combined_dates_msl)),
+    as.character(max(hw_combined_dates_temp)),
+    as.character(max(tbats_combined_dates_temp))
+  ),
+  Start_Value = c(
+    head(hw_combined_values_msl, 1),
+    head(tbats_combined_values_msl, 1),
+    head(hw_combined_values_temp, 1),
+    head(tbats_combined_values_temp, 1)
+  ),
+  End_Value = c(
+    tail(hw_combined_values_msl, 1),
+    tail(tbats_combined_values_msl, 1),
+    tail(hw_combined_values_temp, 1),
+    tail(tbats_combined_values_temp, 1)
+  ),
+  Forecast_Change = c(
+    tail(hw_combined_values_msl, 1) - head(hw_combined_values_msl, 1),
+    tail(tbats_combined_values_msl, 1) - head(tbats_combined_values_msl, 1),
+    tail(hw_combined_values_temp, 1) - head(hw_combined_values_temp, 1),
+    tail(tbats_combined_values_temp, 1) - head(tbats_combined_values_temp, 1)
+  ),
+  Units = c("m", "m", "°C", "°C")
+)
+
+print("Forecast-period change results:")
+print(forecast_change_table)
+
+#Extremes
+msl_threshold_95 <- quantile(model_data$MSLDATA, 0.95, na.rm = TRUE)
+temp_threshold_95 <- quantile(model_data$Temp, 0.95, na.rm = TRUE)
+
+extreme_flags <- model_data %>%
+  mutate(
+    Extreme_MSL = MSLDATA >= msl_threshold_95,
+    Extreme_Temp = Temp >= temp_threshold_95
+  )
+
+extreme_summary <- extreme_flags %>%
+  summarise(
+    Count_Extreme_MSL = sum(Extreme_MSL, na.rm = TRUE),
+    Count_Extreme_Temp = sum(Extreme_Temp, na.rm = TRUE),
+    Temp_and_MSL_Extremes_Simultaneous = sum(Extreme_Temp & Extreme_MSL, na.rm = TRUE)
+  )
+
+top_msl_events <- model_data %>%
+  select(Date, Temp, MSLDATA) %>%
+  arrange(desc(MSLDATA)) %>%
+  slice_head(n = 10)
+
+print("Extreme events summary:")
+print(extreme_summary)
+print("Top 10 highest raw sea-level months:")
+print(top_msl_events)
+
+#Plots
+
+plot_yearly_smoothed <- ggplot() +
+  geom_line(
+    data = annual_plot_data,
+    aes(x = Date_MidYear, y = SeaLevel_Smoothed, colour = "Sea level"),
+    linewidth = 1.4,
+    na.rm = TRUE
+  ) +
+  geom_line(
+    data = annual_plot_data,
+    aes(
+      x = Date_MidYear,
+      y = (Temp_Smoothed - min(Temp_Smoothed, na.rm = TRUE)) /
+        (max(Temp_Smoothed, na.rm = TRUE) - min(Temp_Smoothed, na.rm = TRUE)) *
+        (max(SeaLevel_Smoothed, na.rm = TRUE) - min(SeaLevel_Smoothed, na.rm = TRUE)) +
+        min(SeaLevel_Smoothed, na.rm = TRUE),
+      colour = "Temperature"
+    ),
+    linewidth = 1.2,
+    na.rm = TRUE
+  ) +
+  scale_y_continuous(
+    name = "Sea level (m)",
+    sec.axis = sec_axis(
+      trans = ~ (. - min(annual_plot_data$SeaLevel_Smoothed, na.rm = TRUE)) /
+        (max(annual_plot_data$SeaLevel_Smoothed, na.rm = TRUE) - min(annual_plot_data$SeaLevel_Smoothed, na.rm = TRUE)) *
+        (max(annual_plot_data$Temp_Smoothed, na.rm = TRUE) - min(annual_plot_data$Temp_Smoothed, na.rm = TRUE)) +
+        min(annual_plot_data$Temp_Smoothed, na.rm = TRUE),
+      name = "Temperature (°C)"
+    )
+  ) +
+  scale_x_date(name = "Years") +
+  scale_colour_manual(
+    name = NULL,
+    values = c("Sea level" = "blue", "Temperature" = "orange")
+  ) +
+  labs(
+    title = "Boston yearly average sea level (m) and temperature (°C) change from 1937-2025"
+  ) +
+  theme(
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = "white", colour = "grey70"),
+    legend.key = element_rect(fill = "white", colour = NA)
+  )
+
+plot_sea_level_only <- ggplot() +
+  geom_line(
+    data = monthly_ts_raw,
+    aes(x = Date, y = MSLDATA, colour = "Monthly"),
+    linewidth = 0.55,
+    alpha = 0.75
+  ) +
+  geom_line(
+    data = annual_summary,
+    aes(x = Date_MidYear, y = Annual_Avg_MSLDATA, colour = "Yearly"),
+    linewidth = 1.5
+  ) +
+  scale_x_date(name = "Years") +
+  scale_y_continuous(name = "Sea level (m)") +
+  scale_colour_manual(
+    name = NULL,
+    values = c("Monthly" = "blue3", "Yearly" = "red")
+  ) +
+  labs(
+    title = "Boston sea level over time: monthly and yearly average"
+  ) +
+  theme(
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = "white", colour = "grey70"),
+    legend.key = element_rect(fill = "white", colour = NA)
+  )
+
+r2_val_yearly <- round(summary(model_temp_msl_yearly)$r.squared, 3)
+r2_label_yearly <- sprintf("R² = %.3f", r2_val_yearly)
+
+plot_temp_msl_yearly <- ggplot(annual_summary_for_model, aes(x = Annual_Avg_Temp_C, y = Annual_Avg_MSLDATA)) +
+  geom_point(alpha = 0.7, color = "blue") +
+  geom_smooth(method = "lm", se = TRUE, color = "black", fill = "lightblue") +
+  annotate(
+    "text",
+    x = -Inf, y = Inf,
+    label = r2_label_yearly,
+    hjust = -0.2, vjust = 2,
+    family = plot_font, fontface = "bold", size = 10
+  ) +
+  labs(
+    title = "Yearly Average Temperature vs Yearly Average Sea Level",
+    x = "Yearly average temperature (°C)",
+    y = "Yearly average sea level (m)"
+  )
+
+plot_resid_qq <- ggplot(diagnostic_data, aes(sample = Residuals)) +
+  stat_qq(color = "black") +
+  stat_qq_line(color = "black") +
+  labs(
+    title = "Q-Q Plot of Residuals (Log Sea Level vs Log Temperature Model)",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  )
+
+plot_boxplot_monthly_msl <- ggplot(model_data, aes(x = reorder(Month_label, Month_num), y = MSLDATA)) +
+  stat_boxplot(geom = "errorbar", width = 0.2, colour = "black") +
+  geom_boxplot(fill = "darkblue", alpha = 0.8, colour = "black") +
+  labs(
+    title = "Monthly sea level change (m)",
+    x = "Month",
+    y = "Sea level change (m)"
+  )
+
+year_breaks <- seq(min(model_data$Year), max(model_data$Year), by = 5)
+
+plot_boxplot_yearly_msl <- ggplot(model_data, aes(x = factor(Year), y = MSLDATA, group = factor(Year))) +
+  stat_boxplot(geom = "errorbar", width = 0.2, colour = "black") +
+  geom_boxplot(fill = "orange", alpha = 0.8, colour = "black") +
+  scale_x_discrete(breaks = as.character(year_breaks)) +
+  labs(
+    title = "Yearly sea level change (m) 1937-2025",
+    x = "Year",
+    y = "Sea level change (m)"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Combined annual forecast plot
+sea_vals <- c(
+  annual_plot_train$Annual_Avg_MSLDATA,
+  forecast_msl_df$Lo95,
+  forecast_msl_df$Hi95
+)
+
+temp_vals <- c(
+  annual_plot_train$Annual_Avg_Temp_C,
+  forecast_temp_df$Lo95,
+  forecast_temp_df$Hi95
+)
+
+sea_min <- min(sea_vals, na.rm = TRUE)
+sea_max <- max(sea_vals, na.rm = TRUE)
+temp_min <- min(temp_vals, na.rm = TRUE)
+temp_max <- max(temp_vals, na.rm = TRUE)
+
+if (sea_max == sea_min) sea_max <- sea_min + 1
+if (temp_max == temp_min) temp_max <- temp_min + 1
+
+scale_temp_to_sea <- function(x) {
+  (x - temp_min) / (temp_max - temp_min) * (sea_max - sea_min) + sea_min
+}
+
+scale_sea_to_temp <- function(x) {
+  (x - sea_min) / (sea_max - sea_min) * (temp_max - temp_min) + temp_min
+}
+
+plot_combined_forecast <- ggplot() +
+  geom_line(
+    data = annual_plot_train,
+    aes(x = Date_MidYear, y = Annual_Avg_MSLDATA, colour = "Sea level"),
+    linewidth = 1,
+    alpha = 0.9
+  ) +
+  geom_ribbon(
+    data = forecast_msl_df,
+    aes(x = Date_MidYear, ymin = Lo95, ymax = Hi95),
+    fill = "blue",
+    alpha = 0.15
+  ) +
+  geom_ribbon(
+    data = forecast_msl_df,
+    aes(x = Date_MidYear, ymin = Lo80, ymax = Hi80),
+    fill = "blue",
+    alpha = 0.25
+  ) +
+  geom_line(
+    data = forecast_msl_df,
+    aes(x = Date_MidYear, y = Forecast, colour = "Sea level forecast"),
+    linewidth = 1.3,
+    linetype = "dashed"
+  ) +
+  geom_line(
+    data = annual_plot_train,
+    aes(
+      x = Date_MidYear,
+      y = scale_temp_to_sea(Annual_Avg_Temp_C),
+      colour = "Temperature"
+    ),
+    linewidth = 1,
+    alpha = 0.9
+  ) +
+  geom_ribbon(
+    data = forecast_temp_df,
+    aes(
+      x = Date_MidYear,
+      ymin = scale_temp_to_sea(Lo95),
+      ymax = scale_temp_to_sea(Hi95)
+    ),
+    fill = "orange",
+    alpha = 0.15
+  ) +
+  geom_ribbon(
+    data = forecast_temp_df,
+    aes(
+      x = Date_MidYear,
+      ymin = scale_temp_to_sea(Lo80),
+      ymax = scale_temp_to_sea(Hi80)
+    ),
+    fill = "orange",
+    alpha = 0.25
+  ) +
+  geom_line(
+    data = forecast_temp_df,
+    aes(
+      x = Date_MidYear,
+      y = scale_temp_to_sea(Forecast),
+      colour = "Temperature forecast"
+    ),
+    linewidth = 1.3,
+    linetype = "dashed"
+  ) +
+  scale_y_continuous(
+    name = "Yearly sea level change (m)",
+    sec.axis = sec_axis(
+      trans = ~ scale_sea_to_temp(.),
+      name = "Yearly temperature (°C)"
+    )
+  ) +
+  scale_x_date(name = "Years") +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "Sea level" = "navy",
+      "Sea level forecast" = "blue",
+      "Temperature" = "darkorange",
+      "Temperature forecast" = "orange"
+    )
+  ) +
+  labs(
+    title = "Boston sea level and temperature forecast for 2025"
+  ) +
+  theme(
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = "white", colour = "grey70"),
+    legend.key = element_rect(fill = "white", colour = NA)
+  )
+
+# Sea-level validation + future forecast plot
+validation_msl_full <- bind_rows(
+  tibble(
+    Date = train_dates_msl,
+    Series = "Historical sea level (12-month mean)",
+    Value = as.numeric(msl_train)
+  ),
+  tibble(
+    Date = test_dates_msl,
+    Series = "Actual sea level (2024-2025, 12-month mean)",
+    Value = as.numeric(msl_test)
+  ),
+  tibble(
+    Date = hw_combined_dates_msl,
+    Series = "Holt-Winters forecast",
+    Value = hw_combined_values_msl
+  ),
+  tibble(
+    Date = tbats_combined_dates_msl,
+    Series = "TBATS forecast",
+    Value = tbats_combined_values_msl
+  )
+)
+
+plot_validation_msl <- ggplot(validation_msl_full, aes(x = Date, y = Value, colour = Series)) +
+  geom_line(linewidth = 1.0) +
+  scale_colour_manual(
+    values = c(
+      "Historical sea level (12-month mean)" = "darkblue",
+      "Actual sea level (2024-2025, 12-month mean)" = "black",
+      "Holt-Winters forecast" = "pink",
+      "TBATS forecast" = "red"
+    ),
+    labels = c(
+      "Historical sea level (12-month mean)" = "Historical sea level",
+      "Actual sea level (2024-2025, 12-month mean)" = "Actual sea level",
+      "Holt-Winters forecast" = "Holt Winters",
+      "TBATS forecast" = "TBATS"
+    )
+  ) +
+  labs(
+    title = "Holt winters vs. TBATS forecasts 1937-2024 and the 12 month prediction",
+    x = "Years",
+    y = "Sea level (m)",
+    colour = "Series"
+  ) +
+  theme(
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = "white", colour = "grey70"),
+    legend.key = element_rect(fill = "white", colour = NA)
+  )
+
+# Temperature validation plot
+validation_long_temp <- tibble(
+  Date = test_dates_temp,
+  Actual = as.numeric(temp_test),
+  `Holt-Winters` = as.numeric(fc_hw_temp$mean),
+  TBATS = as.numeric(fc_tbats_temp$mean)
+) %>%
+  pivot_longer(cols = -Date, names_to = "Series", values_to = "Value")
+
+plot_validation_temp <- ggplot(validation_long_temp, aes(x = Date, y = Value, colour = Series)) +
+  geom_line(linewidth = 1.0) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Holt-Winters" = "blue",
+      "TBATS" = "red"
+    )
+  ) +
+  labs(
+    title = "Temperature: actual vs forecasted values (2024-2025)",
+    x = "Date",
+    y = "Temperature (°C)"
+  )
+
+#Summary tables
+final_stats_table <- tibble(
+  Analysis = c(
+    "Spearman correlation: Temp vs MSLDATA",
+    "Yearly regression: Temp vs MSLDATA",
+    "Annual trend: MSLDATA vs Year",
+    "Annual trend: Temp vs Year"
+  ),
+  Statistic = c(
+    unname(spearman_test$estimate),
+    summary(model_temp_msl_yearly)$r.squared,
+    coef(summary(annual_msl_trend))[2, 1],
+    coef(summary(annual_temp_trend))[2, 1]
+  ),
+  P_Value = c(
+    spearman_test$p.value,
+    summary(model_temp_msl_yearly)$coefficients[2, 4],
+    coef(summary(annual_msl_trend))[2, 4],
+    coef(summary(annual_temp_trend))[2, 4]
+  )
+)
+
+#Results of key changes
+print("--- Key observed total changes ---")
+print(overall_observed_change_table)
+
+print("--- Key forecast-period changes ---")
+print(forecast_change_table)
+
+print("--- Final statistical summary table ---")
+print(final_stats_table)
+
+#Outputs
+print("--- Rendering GGPlots to Console ---")
+print(plot_yearly_smoothed)
+print(plot_sea_level_only)
+print(plot_temp_msl_yearly)
+print(plot_boxplot_monthly_msl)
+print(plot_boxplot_yearly_msl)
+print(plot_combined_forecast)
+print(plot_validation_msl)
+print(plot_validation_temp)
+print(plot_resid_qq)
+
+print("--- Rendering Base R Plots to Console ---")
+
+par(
+  family = plot_font,
+  font.main = 2,
+  font.lab = 2,
+  font.axis = 2,
+  cex.main = 2,
+  cex.lab = 2,
+  cex.axis = 2
+)
+plot(msl_decomp)
+grid(col = "lightgrey", lty = "solid")
+
+par(
+  mfrow = c(1, 2),
+  family = plot_font,
+  font.main = 2,
+  font.lab = 2,
+  font.axis = 2,
+  cex.main = 1.5,
+  cex.lab = 1.5,
+  cex.axis = 1.5
+)
+
+acf(msl_ts, lag.max = 48, main = "ACF: Raw Sea Level (MSLDATA)")
+grid(col = "lightgrey", lty = "solid")
+
+pacf(msl_ts, lag.max = 48, main = "PACF: Raw Sea Level (MSLDATA)")
+grid(col = "lightgrey", lty = "solid")
+
+par(mfrow = c(1, 1))
+
+print("All plots generated successfully!")
