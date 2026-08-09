@@ -1,1 +1,1 @@
-This repository provides the code from R studio and the NOAA sea level change from Boston into a singularly combined dataset which investigates the relationship between the temperature and overall sea level change.
+This repository provides the code from R studio and the NOAA sea level change from Boston into a singularly combined dataset which investigates the relationship between the temperature and overall sea level change. It also provides the csvs which were used for the analysis and relationships of the dataset as a whole.
